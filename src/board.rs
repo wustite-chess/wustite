@@ -573,12 +573,6 @@ impl Position {
             if pos.pieces(color, PieceType::King).count() != 1 {
                 return Err(FenError::Invalid("each side needs exactly one king"));
             }
-            if pos.pieces(color, PieceType::Pawn).count() > 8 {
-                return Err(FenError::Invalid("more than eight pawns"));
-            }
-            if pos.color_bb(color).count() > 16 {
-                return Err(FenError::Invalid("more than sixteen pieces"));
-            }
         }
         if (pos.piece_bb(PieceType::Pawn) & (Bitboard::RANK_1 | Bitboard::RANK_8)).any() {
             return Err(FenError::Invalid("pawn on the first or last rank"));
