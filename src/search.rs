@@ -1442,9 +1442,7 @@ impl<'a> Searcher<'a> {
         }
         let in_check = pos.in_check();
         // More than 32 pieces only comes from custom positions, where capture chains can explode
-        if ply >= MAX_PLY - 1
-            || (ply as i32 > self.root_depth as i32 + 3 && pos.occupied().count() > 32)
-        {
+        if ply >= MAX_PLY - 1 || (ply as i32 > self.root_depth + 3 && pos.occupied().count() > 32) {
             return if in_check { 0 } else { self.evaluate(pos, ply) };
         }
 
