@@ -9,7 +9,7 @@ import struct
 from pathlib import Path
 
 INPUT_SIZE = 768
-HIDDEN_SIZE = 128
+HIDDEN_SIZE = 256
 
 
 def convert_network(source: Path, destination: Path) -> None:

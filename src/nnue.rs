@@ -1,4 +1,4 @@
-//! Incrementally updated NNUE evaluation (`(768 -> 128) x 2 -> 1`, SCReLU).
+//! Incrementally updated NNUE evaluation (`(768 -> 256) x 2 -> 1`, SCReLU).
 //!
 //! Uses a compact two-perspective architecture trained with `examples/datagen.rs`
 //! and `examples/train.rs`.
@@ -8,8 +8,8 @@
 //! Each perspective has 768 binary inputs: `(enemy * 6 + piece_type) * 64 + sq`,
 //! with squares flipped vertically (`sq ^ 56`) for black so both views share
 //! one feature-transformer matrix. At inference time the side-to-move's
-//! accumulator multiplies the first 128 output weights ("us") and the opponent's
-//! multiplies the second 128 ("them"), using squared clipped ReLU
+//! accumulator multiplies the first 256 output weights ("us") and the opponent's
+//! multiplies the second 256 ("them"), using squared clipped ReLU
 //! (`clamp(x, 0, QA)^2`).
 //!
 //! Because the first layer is just a sum of active feature columns plus bias,
@@ -27,17 +27,17 @@
 //! check on x86-64), or portable scalar code. Check [`simd_description`] to see
 //! which path is active.
 //!
-//! # File format (`WNNU` v1, little-endian, 197,396 bytes)
+//! # File format (`WNNU` v1, little-endian, 394,772 bytes)
 //!
 //! | Offset | Size | Content |
 //! | --- | --- | --- |
 //! | 0 | 4 | magic `"WNNU"` ([`MAGIC`]) |
 //! | 4 | 4 | version `u32` ([`VERSION`]) |
 //! | 8 | 4 | inputs `u32` (768) |
-//! | 12 | 4 | hidden size `u32` (128) |
-//! | 16 | `2 * 768 * 128` | feature-transformer weights (`i16`, column-major by feature) |
-//! | next | `2 * 128` | feature-transformer bias (`i16`) |
-//! | next | `2 * 256` | output weights (`i16`, "us" then "them") |
+//! | 12 | 4 | hidden size `u32` (256) |
+//! | 16 | `2 * 768 * 256` | feature-transformer weights (`i16`, column-major by feature) |
+//! | next | `2 * 256` | feature-transformer bias (`i16`) |
+//! | next | `2 * 512` | output weights (`i16`, "us" then "them") |
 //! | last | 4 | output bias (`i32`) |
 //!
 //! The default net (`nets/wustite.nnue`) is compiled into the binary and loaded
@@ -87,7 +87,7 @@ use crate::types::{Color, Move, Piece, PieceType, Square, flag};
 /// Binary input features per perspective (`2 * 6 * 64`).
 pub const INPUTS: usize = 768;
 /// Hidden units per perspective.
-pub const HIDDEN: usize = 128;
+pub const HIDDEN: usize = 256;
 /// Quantization scale for feature-transformer activations (`0..=QA`).
 pub const QA: i32 = 255;
 /// Quantization scale for output layer weights.
@@ -102,7 +102,7 @@ pub const MAGIC: [u8; 4] = *b"WNNU";
 pub const VERSION: u32 = 1;
 /// Header size in bytes (magic, version, inputs, hidden).
 pub const HEADER_BYTES: usize = 16;
-/// Exact byte length of a valid v1 network file (197,396 bytes).
+/// Exact byte length of a valid v1 network file (394,772 bytes).
 pub const FILE_BYTES: usize = HEADER_BYTES + 2 * (INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN) + 4;
 
 /// Built-in network embedded from `nets/wustite.nnue`.

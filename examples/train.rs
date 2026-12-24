@@ -1,4 +1,4 @@
-//! Pure-Rust NNUE trainer for Wustite's `(768 -> 128) x 2 -> 1` SCReLU network.
+//! Pure-Rust NNUE trainer for Wustite's `(768 -> 256) x 2 -> 1` SCReLU network.
 //!
 //! Reads `fen;score;wdl` files produced by `examples/datagen.rs`. Scores are
 //! side-to-move centipawns; WDL values are `0` (loss), `1` (draw), or `2` (win)
