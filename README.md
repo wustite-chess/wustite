@@ -139,14 +139,15 @@ The `syzygy` feature reads Syzygy tables from a folder. Set the folder with:
 setoption name SyzygyPath value C:\path\to\syzygy
 ```
 
-The folder needs both file types for each material set. The `.rtbw` files give win, draw or loss, and the `.rtbz` files give distance-to-zero information. Draws can be answered from `.rtbw` files alone, while wins, losses and root move selection need `.rtbz` files as well and fall back to the search if they are missing.
+The folder needs both file types for each material set. The `.rtbw` files give win, draw or loss, and the `.rtbz` files give distance-to-zero information. The search uses the `.rtbw` files on their own, except for moves from the root. Those need the `.rtbz` files as well, and fall back to the search if they are missing.
 
 The tables are on the Lichess tablebase mirror, in the `3-4-5-wdl` and `3-4-5-dtz` folders. Start with the 3-piece and 4-piece files. The 5-piece set is very large.
 
-When tables are loaded, the search probes [`root_probe`][root_probe] at the root for winning positions and [`tb_score`][tb_score] at interior nodes (`ply > 0`) to cut off with exact tablebase scores.
+When tables are loaded, the search probes [`root_probe`][root_probe] at the root for winning positions, [`tb_score`][tb_score] one move later, and the faster [`wdl_score`][wdl_score] deeper in the search. Quiescence search doesn't probe.
 
 [root_probe]: src/syzygy.rs
 [tb_score]: src/syzygy.rs
+[wdl_score]: src/syzygy.rs
 
 ## Architecture
 

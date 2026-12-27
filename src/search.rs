@@ -529,12 +529,15 @@ fn pick_move(list: &mut MoveList, scores: &mut [i32; MAX_MOVES], start: usize) -
     list[start]
 }
 
+// Tablebase wins found inside the search also count plies from the root.
+const PLY_SCORE_MIN: i32 = 20_000 - 1000 - MAX_PLY as i32;
+
 // TT mate scores are stored relative to the position so the same entry works at another root ply.
 #[inline(always)]
 fn score_to_tt(score: i32, ply: usize) -> i32 {
-    if score >= MATE_IN_MAX {
+    if score >= PLY_SCORE_MIN {
         score + ply as i32
-    } else if score <= -MATE_IN_MAX {
+    } else if score <= -PLY_SCORE_MIN {
         score - ply as i32
     } else {
         score
@@ -543,9 +546,9 @@ fn score_to_tt(score: i32, ply: usize) -> i32 {
 
 #[inline(always)]
 fn score_from_tt(score: i32, ply: usize) -> i32 {
-    if score >= MATE_IN_MAX {
+    if score >= PLY_SCORE_MIN {
         score - ply as i32
-    } else if score <= -MATE_IN_MAX {
+    } else if score <= -PLY_SCORE_MIN {
         score + ply as i32
     } else {
         score
@@ -958,15 +961,6 @@ impl<'a> Searcher<'a> {
         if self.stopped {
             return 0;
         }
-        #[cfg(feature = "syzygy")]
-        {
-            if ply > 0 {
-                if let Some(score) = crate::syzygy::tb_score(pos) {
-                    self.pv_len[ply] = 0;
-                    return score;
-                }
-            }
-        }
         if ply > self.seldepth {
             self.seldepth = ply;
         }
@@ -1009,6 +1003,26 @@ impl<'a> Searcher<'a> {
                 && pos.halfmove_clock() < 90
             {
                 return tt_score;
+            }
+        }
+
+        #[cfg(feature = "syzygy")]
+        {
+            let score = match ply {
+                0 => None,
+                1 => crate::syzygy::tb_score(pos),
+                _ => crate::syzygy::wdl_score(pos, ply),
+            };
+            if let Some(score) = score {
+                self.tt.store(
+                    key,
+                    Move::NONE,
+                    score_to_tt(score, ply),
+                    NO_EVAL,
+                    depth + 6,
+                    Bound::Exact,
+                );
+                return score;
             }
         }
 
@@ -1424,15 +1438,6 @@ impl<'a> Searcher<'a> {
         }
         if self.stopped {
             return 0;
-        }
-        #[cfg(feature = "syzygy")]
-        {
-            if ply > 0 {
-                if let Some(score) = crate::syzygy::tb_score(pos) {
-                    self.pv_len[ply] = 0;
-                    return score;
-                }
-            }
         }
         if ply > self.seldepth {
             self.seldepth = ply;

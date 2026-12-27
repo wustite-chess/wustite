@@ -3,12 +3,13 @@
 //! Tables are loaded from `.rtbw` (WDL) and `.rtbz` (DTZ) files and shared by all
 //! search threads. Probes use side-to-move results; search scores apply DTZ in
 //! plies and remain below mate scores. Castling rights, en passant, unsupported
-//! material, or ambiguous WDL prevent a WDL answer. Search scoring also needs
-//! DTZ data, so missing distance data falls back to the normal evaluator.
+//! material, or ambiguous WDL prevent a WDL answer. Moves from the root are scored
+//! with DTZ data. Deeper positions use only WDL data, which is much faster.
 //!
 //! The loaded tables live in a process-wide slot, so `setoption name SyzygyPath`
 //! replaces them for every search thread at once. Call [`set_path`] to configure
-//! the folder, [`root_probe`] at the search root, and [`tb_score`] inside search.
+//! the folder, [`root_probe`] at the search root, [`tb_score`] one move from the
+//! root, and [`wdl_score`] deeper in the search.
 //!
 //! # Examples
 //!
@@ -24,7 +25,7 @@ use std::sync::{Arc, RwLock};
 
 use shakmaty::fen::Fen;
 use shakmaty::{CastlingMode, Chess};
-use shakmaty_syzygy::Tablebase;
+use shakmaty_syzygy::{Tablebase, Wdl};
 
 use crate::Position;
 
@@ -144,6 +145,31 @@ pub fn tb_score(pos: &Position) -> Option<i32> {
         .abs()
         .min(1000);
     Some(wdl_result * (TB_WIN - distance_plies))
+}
+
+/// Fast score for the tablebase result of `pos`, for use deep inside the search.
+///
+/// Reads only the `.rtbw` files. Those are exact just after a capture or pawn
+/// move, so any other position returns `None`. Results that the 50-move rule turns
+/// into draws score `0`. Wins and losses rank below every [`tb_score`] win and
+/// favour reaching the tables in fewer plies.
+pub fn wdl_score(pos: &Position, ply: usize) -> Option<i32> {
+    if pos.halfmove_clock() != 0 {
+        return None;
+    }
+    let active_tables = TABLES.read().ok()?;
+    let tablebase = active_tables.as_ref()?;
+    let chess_position = tablebase.to_chess(pos)?;
+    let win = TB_WIN - 1000 - ply as i32;
+    match tablebase
+        .tables
+        .probe_wdl_after_zeroing(&chess_position)
+        .ok()?
+    {
+        Wdl::Win => Some(win),
+        Wdl::Loss => Some(-win),
+        _ => Some(0),
+    }
 }
 
 /// Find a winning tablebase move and return it with score [`TB_WIN`].
