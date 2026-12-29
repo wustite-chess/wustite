@@ -58,7 +58,7 @@ const CORR_SIZE: usize = 16_384;
 const TT_MOVE_SCORE: i32 = 1 << 30;
 /// Quiescence futility margin in centipawns. A capture is skipped when the static
 /// eval, plus this margin and the captured piece's value, can't reach `alpha`.
-const QS_FUTILITY_MARGIN: i32 = 400;
+const QS_FUTILITY_MARGIN: i32 = 600;
 /// Base move-ordering score for SEE >= 0 captures and queen promotions.
 const GOOD_CAPTURE: i32 = 1 << 28;
 /// Base move-ordering score for killer moves.
@@ -98,14 +98,14 @@ const fn ln(x: f64) -> f64 {
     k as f64 * core::f64::consts::LN_2 + 2.0 * sum
 }
 
-/// Build the compile-time LMR table (`0.75 + ln(depth) * ln(move_count) / 2.25`).
+/// Build the compile-time LMR table (`1.02 + ln(depth) * ln(move_count) / 1.85`).
 const fn build_lmr() -> [[u8; 64]; 64] {
     let mut table = [[0u8; 64]; 64];
     let mut depth = 1;
     while depth < 64 {
         let mut count = 1;
         while count < 64 {
-            let value = 0.75 + ln(depth as f64) * ln(count as f64) / 2.25;
+            let value = 1.02 + ln(depth as f64) * ln(count as f64) / 1.85;
             table[depth][count] = value as u8;
             count += 1;
         }
@@ -254,15 +254,15 @@ impl Params {
             nnue: true,
             hist_pruning: false,
             hist_prune_margin: 3000,
-            rfp_margin: 80,
+            rfp_margin: 70,
             razor_margin: 250,
-            futility_base: 100,
-            futility_slope: 120,
+            futility_base: 52,
+            futility_slope: 107,
             nmp_base: 3,
             nmp_verify_depth: 12,
-            see_capture_margin: 100,
-            see_quiet_margin: 60,
-            aspiration_delta: 20,
+            see_capture_margin: 80,
+            see_quiet_margin: 48,
+            aspiration_delta: 16,
             probcut_margin: 200,
             singular_depth: 8,
         }
@@ -1096,7 +1096,7 @@ impl<'a> Searcher<'a> {
                 && !self.stack[ply - 1].mv.is_none()
                 && pos.has_non_pawn_material(us)
             {
-                let reduction = p.nmp_base + depth / 4 + ((eval - beta) / 200).min(3);
+                let reduction = p.nmp_base + depth / 4 + ((eval - beta) / 138).min(3);
                 let child = self.make_null_move(pos, ply);
                 self.stack[ply].mv = Move::NONE;
                 self.stack[ply].piece = 0;
@@ -1228,7 +1228,7 @@ impl<'a> Searcher<'a> {
                     continue;
                 }
                 if p.lmp && depth <= 6 {
-                    let base = 3 + depth * depth;
+                    let base = 5 + depth * depth * 5 / 4;
                     let limit = if improving { base } else { base / 2 };
                     if move_count > limit {
                         skip_quiets = true;
@@ -1312,7 +1312,7 @@ impl<'a> Searcher<'a> {
                         reduction -= 1;
                     }
                     if p.hist_lmr {
-                        reduction -= self.quiet_history(us, moved, mv, ply) / 6144;
+                        reduction -= self.quiet_history(us, moved, mv, ply) / 4930;
                     }
                 }
                 let reduced = if reduction > 0 {
@@ -1387,7 +1387,7 @@ impl<'a> Searcher<'a> {
     }
 
     fn reward_captures(&mut self, pos: &Position, depth: i32, winner: Move, tried: &[Move]) {
-        let bonus = (155 * depth - 80).clamp(0, 2_000);
+        let bonus = (214 * depth - 80).clamp(0, 2_000);
         if !winner.is_none() {
             self.reward_capture(pos, winner, bonus);
         }
@@ -1404,7 +1404,7 @@ impl<'a> Searcher<'a> {
             self.stack[ply].killers[1] = self.stack[ply].killers[0];
             self.stack[ply].killers[0] = mv;
         }
-        let bonus = (155 * depth - 80).clamp(0, 2_000);
+        let bonus = (214 * depth - 80).clamp(0, 2_000);
         self.update_history(us, mv, bonus);
         for &quiet in tried {
             self.update_history(us, quiet, -bonus);

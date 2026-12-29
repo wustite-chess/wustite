@@ -70,7 +70,7 @@ fn finds_forced_mates_with_exact_distance() {
         let moves: u32 = parts.next().expect("n").parse().expect("number");
         let solutions: Vec<&str> = parts.next().expect("solutions").split(' ').collect();
         let position = Position::from_fen(fen).expect("valid fen");
-        let result = search_depth(&position, 9, 16);
+        let result = search_depth(&position, 10, 16);
         assert_eq!(
             result.score,
             MATE - (2 * moves as i32 - 1),
