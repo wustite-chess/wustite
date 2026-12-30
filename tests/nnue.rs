@@ -165,19 +165,47 @@ fn simd_and_scalar_evaluations_agree() {
 }
 
 #[test]
-fn feature_indices_are_a_bijection_per_perspective() {
+fn feature_indices_are_unique_and_cover_every_bucket() {
     for perspective in Color::ALL {
-        let mut seen = vec![false; INPUTS];
-        for piece in Piece::ALL {
-            for square_index in 0..64 {
-                let index =
-                    feature_index(perspective, piece, wustite::Square::from_idx(square_index));
-                assert!(index < INPUTS);
-                assert!(!seen[index], "duplicate index {index}");
-                seen[index] = true;
+        let mut covered = vec![false; INPUTS];
+        for king_index in 0..64 {
+            let king = wustite::Square::from_idx(king_index);
+            let mut seen = vec![false; INPUTS];
+            for piece in Piece::ALL {
+                for square_index in 0..64 {
+                    let square = wustite::Square::from_idx(square_index);
+                    let index = feature_index(perspective, king, piece, square);
+                    assert!(index < INPUTS);
+                    assert!(!seen[index], "duplicate index {index}");
+                    seen[index] = true;
+                    covered[index] = true;
+                }
             }
         }
-        assert!(seen.iter().all(|&was_seen| was_seen));
+        assert!(covered.iter().all(|&was_covered| was_covered));
+    }
+}
+
+#[test]
+fn left_right_mirrored_positions_score_the_same() {
+    let net = network_from_seed(77);
+    for (fen, mirrored) in [
+        (
+            "4k3/8/8/2p5/8/5N2/PP6/6K1 w - - 0 1",
+            "3k4/8/8/5p2/8/2N5/6PP/1K6 w - - 0 1",
+        ),
+        (
+            "r5k1/5ppp/8/8/8/8/Q4PPP/4K3 b - - 0 1",
+            "1k5r/ppp5/8/8/8/8/PPP4Q/3K4 b - - 0 1",
+        ),
+    ] {
+        let scores = [fen, mirrored].map(|fen| {
+            let position = Position::from_fen(fen).expect("fen");
+            let mut accumulator = Accumulator::default();
+            refresh(&net, &mut accumulator, &position);
+            evaluate(&net, &accumulator, position.side_to_move())
+        });
+        assert_eq!(scores[0], scores[1], "{fen}");
     }
 }
 

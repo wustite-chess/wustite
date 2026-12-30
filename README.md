@@ -157,7 +157,7 @@ Search is fail-soft PVS with iterative deepening, aspiration windows, quiescence
 
 Move ordering tries the transposition table move first, then captures split by SEE and sorted with MVV-LVA. After that come two killers, the counter move, butterfly history with gravity, and 1- and 2-ply continuation history.
 
-The evaluation is an incrementally updated `(768 -> 256) x 2 -> 1` network with SCReLU activation, with AVX-512BW, AVX2 and scalar code paths. PeSTO is the fallback. When one side has only a king, a mop-up term takes over if the other side can force mate with what it has. A rook or queen qualifies with any pawns. Two bishops on opposite colours, or a bishop and a knight, qualify only without pawns.
+The evaluation is an incrementally updated `(4 x 768 -> 256) x 2 -> 1` network with king buckets, horizontal mirroring and SCReLU activation, with AVX-512BW, AVX2 and scalar code paths. PeSTO is the fallback. When one side has only a king, a mop-up term takes over if the other side can force mate with what it has. A rook or queen qualifies with any pawns. Two bishops on opposite colours, or a bishop and a knight, qualify only without pawns.
 
 The transposition table is lockless and XOR-verified. It is shared across threads, in 64-byte buckets with four slots each.
 
@@ -192,7 +192,7 @@ Self-play data comes from `examples/datagen.rs`, which writes `fen;score;wdl` li
 cargo run --release --example datagen -- --out data.txt --threads 4 --positions 2000000 --nodes 8000
 ```
 
-`--net FILE` labels positions with an existing network instead of PeSTO. The built-in network was trained on about 30 million positions generated this way, using `examples/train.rs`, a pure-Rust trainer. The repo also includes a magic multiplier finder in `examples/find_magics.rs`.
+`--net FILE` labels positions with an existing network instead of PeSTO. The built-in network was trained on about 60 million positions generated this way, using `examples/train.rs`, a pure-Rust trainer. The repo also includes a magic multiplier finder in `examples/find_magics.rs`.
 
 Strength tests run through `tools/sprt.py`, which needs Python 3 and [fastchess](https://github.com/Disservin/fastchess/releases). Put the fastchess executable in `testing/` or on your `PATH`. The script downloads the [`UHO_Lichess_4852_v1`](https://github.com/official-stockfish/books) opening book on its first run.
 

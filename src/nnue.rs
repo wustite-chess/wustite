@@ -1,13 +1,16 @@
-//! Incrementally updated NNUE evaluation (`(768 -> 256) x 2 -> 1`, SCReLU).
+//! Incrementally updated NNUE evaluation (`(4 x 768 -> 256) x 2 -> 1`, SCReLU).
 //!
 //! Uses a compact two-perspective architecture trained with `examples/datagen.rs`
 //! and `examples/train.rs`.
 //!
 //! # Architecture and incremental updates
 //!
-//! Each perspective has 768 binary inputs: `(enemy * 6 + piece_type) * 64 + sq`,
-//! with squares flipped vertically (`sq ^ 56`) for black so both views share
-//! one feature-transformer matrix. At inference time the side-to-move's
+//! Each perspective has 768 binary inputs per king bucket:
+//! `(enemy * 6 + piece_type) * 64 + sq`, with squares flipped vertically
+//! (`sq ^ 56`) for black so both views share one feature-transformer matrix.
+//! The perspective's own king picks one of four buckets (castled corner, centre
+//! of the back rank, second rank, anywhere further up). When that king stands on
+//! files e to h, the board is also mirrored left to right (`sq ^ 7`). At inference time the side-to-move's
 //! accumulator multiplies the first 256 output weights ("us") and the opponent's
 //! multiplies the second 256 ("them"), using squared clipped ReLU
 //! (`clamp(x, 0, QA)^2`).
@@ -15,6 +18,8 @@
 //! Because the first layer is just a sum of active feature columns plus bias,
 //! [`update`] doesn't recompute it from scratch on every move—it copies the
 //! parent [`Accumulator`] and adds/subtracts the 2 to 5 features that changed.
+//! A king move that changes the bucket or the mirroring changes every feature,
+//! so [`update`] recomputes that one perspective.
 //!
 //! # Quantization and SIMD
 //!
@@ -27,15 +32,15 @@
 //! check on x86-64), or portable scalar code. Check [`simd_description`] to see
 //! which path is active.
 //!
-//! # File format (`WNNU` v1, little-endian, 394,772 bytes)
+//! # File format (`WNNU` v2, little-endian, 1,574,420 bytes)
 //!
 //! | Offset | Size | Content |
 //! | --- | --- | --- |
 //! | 0 | 4 | magic `"WNNU"` ([`MAGIC`]) |
 //! | 4 | 4 | version `u32` ([`VERSION`]) |
-//! | 8 | 4 | inputs `u32` (768) |
+//! | 8 | 4 | inputs `u32` (3072) |
 //! | 12 | 4 | hidden size `u32` (256) |
-//! | 16 | `2 * 768 * 256` | feature-transformer weights (`i16`, column-major by feature) |
+//! | 16 | `2 * 3072 * 256` | feature-transformer weights (`i16`, column-major by feature) |
 //! | next | `2 * 256` | feature-transformer bias (`i16`) |
 //! | next | `2 * 512` | output weights (`i16`, "us" then "them") |
 //! | last | 4 | output bias (`i32`) |
@@ -84,8 +89,10 @@ use std::sync::{Arc, OnceLock, RwLock};
 use crate::board::Position;
 use crate::types::{Color, Move, Piece, PieceType, Square, flag};
 
-/// Binary input features per perspective (`2 * 6 * 64`).
-pub const INPUTS: usize = 768;
+/// Number of king buckets, each with its own set of piece-square weights.
+pub const KING_BUCKETS: usize = 4;
+/// Binary input features per perspective (`KING_BUCKETS * 2 * 6 * 64`).
+pub const INPUTS: usize = KING_BUCKETS * 768;
 /// Hidden units per perspective.
 pub const HIDDEN: usize = 256;
 /// Quantization scale for feature-transformer activations (`0..=QA`).
@@ -99,10 +106,10 @@ pub const OUTPUT_LIMIT: i16 = 127;
 /// Four-byte file header magic (`WNNU`).
 pub const MAGIC: [u8; 4] = *b"WNNU";
 /// Supported `WNNU` format version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Header size in bytes (magic, version, inputs, hidden).
 pub const HEADER_BYTES: usize = 16;
-/// Exact byte length of a valid v1 network file (394,772 bytes).
+/// Exact byte length of a valid v2 network file (1,574,420 bytes).
 pub const FILE_BYTES: usize = HEADER_BYTES + 2 * (INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN) + 4;
 
 /// Built-in network embedded from `nets/wustite.nnue`.
@@ -129,7 +136,7 @@ pub enum LoadError {
     Magic,
     /// Unsupported format version.
     Version(u32),
-    /// Network dimensions don't match `768x128`.
+    /// Network dimensions don't match this build's [`INPUTS`] and [`HIDDEN`].
     Shape {
         /// Input count from the file header.
         inputs: u32,
@@ -186,6 +193,47 @@ impl Default for Accumulator {
     }
 }
 
+/// King bucket by own-side square, after mirroring the king onto files a to d.
+const BUCKET_BY_RANK: [[usize; 4]; 8] = [
+    [0, 0, 1, 1],
+    [2, 2, 2, 2],
+    [3, 3, 3, 3],
+    [3, 3, 3, 3],
+    [3, 3, 3, 3],
+    [3, 3, 3, 3],
+    [3, 3, 3, 3],
+    [3, 3, 3, 3],
+];
+
+/// Feature offset and square flip that a king square selects for one perspective.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KingView {
+    offset: usize,
+    flip: usize,
+}
+
+impl KingView {
+    #[inline(always)]
+    fn new(perspective: Color, king: Square) -> KingView {
+        let rank_flip = 56 * perspective.idx();
+        let king = king.idx() ^ rank_flip;
+        let file_flip = if king & 7 >= 4 { 7 } else { 0 };
+        let king = king ^ file_flip;
+        KingView {
+            offset: BUCKET_BY_RANK[king >> 3][king & 7] * 768,
+            flip: rank_flip ^ file_flip,
+        }
+    }
+
+    #[inline(always)]
+    fn feature(self, perspective: Color, piece: Piece, square: Square) -> usize {
+        let is_opponent_piece = usize::from(piece.color() != perspective);
+        self.offset
+            + (is_opponent_piece * 6 + piece.piece_type().idx()) * 64
+            + (square.idx() ^ self.flip)
+    }
+}
+
 fn read_i16(bytes: &[u8], offset: usize) -> i16 {
     i16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
@@ -199,7 +247,7 @@ fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     ])
 }
 
-/// Pack quantized weights into the little-endian `WNNU` v1 format.
+/// Pack quantized weights into the little-endian `WNNU` v2 format.
 ///
 /// The slices must contain `INPUTS * HIDDEN`, `HIDDEN`, and `2 * HIDDEN`
 /// values, respectively. This function writes the supplied values as-is;
@@ -223,7 +271,7 @@ pub fn serialize(
 }
 
 impl Network {
-    /// Parse and validate a `WNNU` v1 byte buffer into a [`Network`].
+    /// Parse and validate a `WNNU` v2 byte buffer into a [`Network`].
     ///
     /// # Errors
     ///
@@ -284,7 +332,7 @@ impl Network {
         })
     }
 
-    /// Serialize this network back into `WNNU` v1 bytes.
+    /// Serialize this network back into `WNNU` v2 bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
         serialize(
             &self.ft_weights,
@@ -300,25 +348,27 @@ impl Network {
     }
 }
 
-/// Map `(perspective, piece, square)` to an input index in `0..768`.
+/// Map `(perspective, king, piece, square)` to an input index in `0..INPUTS`.
 ///
-/// Mirrors ranks (`sq ^ 56`) and swaps own/enemy when `perspective == Black` so
-/// one set of weights covers both sides.
+/// `king` is the square of `perspective`'s own king. It selects the bucket, and
+/// when it stands on files e to h the whole board is mirrored so that the king is
+/// always seen on files a to d. Ranks are mirrored (`sq ^ 56`) and own/enemy are
+/// swapped when `perspective == Black`, so one set of weights covers both sides.
 ///
 /// ```
 /// use wustite::nnue::{feature_index, INPUTS};
 /// use wustite::{Color, Piece, Square};
 ///
-/// let white_view = feature_index(Color::White, Piece::WhitePawn, Square::E2);
-/// let black_view = feature_index(Color::Black, Piece::BlackPawn, Square::E7);
+/// let white_view = feature_index(Color::White, Square::E1, Piece::WhitePawn, Square::E2);
+/// let black_view = feature_index(Color::Black, Square::E8, Piece::BlackPawn, Square::E7);
+/// let mirrored = feature_index(Color::White, Square::D1, Piece::WhitePawn, Square::D2);
 /// assert_eq!(white_view, black_view);
+/// assert_eq!(white_view, mirrored);
 /// assert!(white_view < INPUTS);
 /// ```
 #[inline(always)]
-pub fn feature_index(perspective: Color, piece: Piece, square: Square) -> usize {
-    let is_opponent_piece = usize::from(piece.color() != perspective);
-    let perspective_square = square.idx() ^ (56 * perspective.idx());
-    (is_opponent_piece * 6 + piece.piece_type().idx()) * 64 + perspective_square
+pub fn feature_index(perspective: Color, king: Square, piece: Piece, square: Square) -> usize {
+    KingView::new(perspective, king).feature(perspective, piece, square)
 }
 
 /// Recompute both perspective accumulators from `pos`.
@@ -327,15 +377,24 @@ pub fn feature_index(perspective: Color, piece: Piece, square: Square) -> usize 
 /// available; [`update`] is cheaper when extending a known legal move.
 pub fn refresh(net: &Network, acc: &mut Accumulator, pos: &Position) {
     for perspective in Color::ALL {
-        let perspective_accumulator = &mut acc.v[perspective.idx()];
-        *perspective_accumulator = net.ft_bias;
-        for square in pos.occupied() {
-            if let Some(piece) = pos.piece_on(square) {
-                simd::add_assign(
-                    perspective_accumulator,
-                    net.column(feature_index(perspective, piece, square)),
-                );
-            }
+        refresh_perspective(net, &mut acc.v[perspective.idx()], pos, perspective);
+    }
+}
+
+fn refresh_perspective(
+    net: &Network,
+    accumulator: &mut [i16; HIDDEN],
+    pos: &Position,
+    perspective: Color,
+) {
+    let view = KingView::new(perspective, pos.king_square(perspective));
+    *accumulator = net.ft_bias;
+    for square in pos.occupied() {
+        if let Some(piece) = pos.piece_on(square) {
+            simd::add_assign(
+                accumulator,
+                net.column(view.feature(perspective, piece, square)),
+            );
         }
     }
 }
@@ -344,12 +403,13 @@ pub fn refresh(net: &Network, acc: &mut Accumulator, pos: &Position) {
 pub fn scalar_refresh(net: &Network, acc: &mut Accumulator, pos: &Position) {
     for perspective in Color::ALL {
         let perspective_accumulator = &mut acc.v[perspective.idx()];
+        let view = KingView::new(perspective, pos.king_square(perspective));
         *perspective_accumulator = net.ft_bias;
         for square in pos.occupied() {
             if let Some(piece) = pos.piece_on(square) {
                 simd::scalar::add_assign(
                     perspective_accumulator,
-                    net.column(feature_index(perspective, piece, square)),
+                    net.column(view.feature(perspective, piece, square)),
                 );
             }
         }
@@ -412,17 +472,26 @@ pub fn update(
     for perspective in Color::ALL {
         let index = perspective.idx();
         let accumulator = &mut child_accumulator.v[index];
+        let view = KingView::new(perspective, pos.king_square(perspective));
+        // A king that changes bucket or crosses the middle changes every feature it sees.
+        if perspective == side_to_move
+            && moving_piece.piece_type() == PieceType::King
+            && KingView::new(perspective, to_square) != view
+        {
+            refresh_perspective(net, accumulator, &pos.make_move(chess_move), perspective);
+            continue;
+        }
         *accumulator = parent_accumulator.v[index];
         for &(piece, square) in &added_features[..added_count] {
             simd::add_assign(
                 accumulator,
-                net.column(feature_index(perspective, piece, square)),
+                net.column(view.feature(perspective, piece, square)),
             );
         }
         for &(piece, square) in &removed_features[..removed_count] {
             simd::sub_assign(
                 accumulator,
-                net.column(feature_index(perspective, piece, square)),
+                net.column(view.feature(perspective, piece, square)),
             );
         }
     }

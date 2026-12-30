@@ -1,4 +1,4 @@
-//! Pure-Rust NNUE trainer for Wustite's `(768 -> 256) x 2 -> 1` SCReLU network.
+//! Pure-Rust NNUE trainer for Wustite's `(4 x 768 -> 256) x 2 -> 1` SCReLU network.
 //!
 //! Reads `fen;score;wdl` files produced by `examples/datagen.rs`. Scores are
 //! side-to-move centipawns; WDL values are `0` (loss), `1` (draw), or `2` (win)
@@ -25,6 +25,8 @@ use std::time::Instant;
 use wustite::Position;
 use wustite::nnue::{self, HIDDEN, INPUTS, QA, QB, SCALE};
 
+// Feature-transformer weights that belong to one king bucket.
+const BUCKET_WEIGHTS: usize = INPUTS / nnue::KING_BUCKETS * HIDDEN;
 // A legal chess position contains at most 32 pieces.
 const MAX_POSITION_PIECES: usize = 32;
 // Retain only this many FENs for the quantized-vs-float report.
@@ -67,7 +69,7 @@ struct Sample {
     target: f32,
 }
 
-/// Float network weights trained by Adam before quantizing into `WNNU` v1 format.
+/// Float network weights trained by Adam before quantizing into `WNNU` v2 format.
 #[derive(Clone)]
 struct Params {
     feature_weights: Vec<f32>,
@@ -112,7 +114,7 @@ impl Params {
         }
     }
 
-    /// Quantize float weights (`QA`, `QB`) and serialize them as a `WNNU` v1 `.nnue` file.
+    /// Quantize float weights (`QA`, `QB`) and serialize them as a `WNNU` v2 `.nnue` file.
     fn to_bytes(&self) -> Vec<u8> {
         let feature_weights_i16: Vec<i16> = self
             .feature_weights
@@ -160,10 +162,13 @@ impl Params {
     }
 
     /// Load a `.params` float checkpoint previously saved by [`Params::save_raw`].
+    ///
+    /// A checkpoint trained with a single king bucket is copied into every bucket.
     fn load_raw(path: &str) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
         let expected = (INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN + 1) * 4;
-        if bytes.len() != expected {
+        let single_bucket = (BUCKET_WEIGHTS + HIDDEN + 2 * HIDDEN + 1) * 4;
+        if bytes.len() != expected && bytes.len() != single_bucket {
             return Err(format!(
                 "{path}: expected {expected} bytes, found {}",
                 bytes.len()
@@ -173,13 +178,22 @@ impl Params {
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
         let mut params = Self::zeros();
-        for weight in params
-            .feature_weights
+        let stored_weights = if bytes.len() == expected {
+            INPUTS * HIDDEN
+        } else {
+            BUCKET_WEIGHTS
+        };
+        for weight in params.feature_weights[..stored_weights]
             .iter_mut()
             .chain(params.feature_biases.iter_mut())
             .chain(params.output_weights.iter_mut())
         {
             *weight = values.next().expect("checkpoint length was validated");
+        }
+        // Start every king bucket from the weights of a single-bucket checkpoint.
+        let (stored, missing) = params.feature_weights.split_at_mut(stored_weights);
+        for bucket in missing.chunks_exact_mut(BUCKET_WEIGHTS) {
+            bucket.copy_from_slice(&stored[..BUCKET_WEIGHTS]);
         }
         params.output_bias = values.next().expect("checkpoint length was validated");
         Ok(params)
@@ -406,14 +420,16 @@ fn build_sample(position: &Position, target: f32) -> Sample {
         feature_count: 0,
         target,
     };
+    let own_king = position.king_square(side_to_move);
+    let opponent_king = position.king_square(side_to_move.flip());
     let mut feature_count = 0;
     for square in position.occupied() {
         if let Some(piece) = position.piece_on(square) {
             if feature_count < MAX_POSITION_PIECES {
                 sample.side_to_move_features[feature_count] =
-                    nnue::feature_index(side_to_move, piece, square) as u16;
+                    nnue::feature_index(side_to_move, own_king, piece, square) as u16;
                 sample.opponent_features[feature_count] =
-                    nnue::feature_index(side_to_move.flip(), piece, square) as u16;
+                    nnue::feature_index(side_to_move.flip(), opponent_king, piece, square) as u16;
                 feature_count += 1;
             }
         }
