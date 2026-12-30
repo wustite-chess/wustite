@@ -22,8 +22,8 @@ use std::fs;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use wustite::Position;
 use wustite::nnue::{self, HIDDEN, INPUTS, QA, QB, SCALE};
+use wustite::{Color, Piece, PieceType, Position, Square};
 
 // Feature-transformer weights that belong to one king bucket.
 const BUCKET_WEIGHTS: usize = INPUTS / nnue::KING_BUCKETS * HIDDEN;
@@ -412,30 +412,68 @@ impl Adam {
     }
 }
 
-fn build_sample(position: &Position, target: f32) -> Sample {
-    let side_to_move = position.side_to_move();
-    let mut sample = Sample {
-        side_to_move_features: [0; MAX_POSITION_PIECES],
-        opponent_features: [0; MAX_POSITION_PIECES],
-        feature_count: 0,
-        target,
-    };
-    let own_king = position.king_square(side_to_move);
-    let opponent_king = position.king_square(side_to_move.flip());
-    let mut feature_count = 0;
-    for square in position.occupied() {
-        if let Some(piece) = position.piece_on(square) {
-            if feature_count < MAX_POSITION_PIECES {
-                sample.side_to_move_features[feature_count] =
-                    nnue::feature_index(side_to_move, own_king, piece, square) as u16;
-                sample.opponent_features[feature_count] =
-                    nnue::feature_index(side_to_move.flip(), opponent_king, piece, square) as u16;
-                feature_count += 1;
+/// One training position in 32 bytes, so that large data sets fit in memory.
+struct PackedSample {
+    occupied: u64,
+    // One nibble per occupied square, in square order.
+    pieces: [u8; MAX_POSITION_PIECES / 2],
+    target: f32,
+    side_to_move: Color,
+}
+
+impl PackedSample {
+    fn new(position: &Position, target: f32) -> Self {
+        let mut packed = Self {
+            occupied: 0,
+            pieces: [0; MAX_POSITION_PIECES / 2],
+            target,
+            side_to_move: position.side_to_move(),
+        };
+        let mut count = 0;
+        for square in position.occupied() {
+            if let Some(piece) = position.piece_on(square) {
+                if count < MAX_POSITION_PIECES {
+                    packed.occupied |= 1 << square.idx();
+                    packed.pieces[count / 2] |= (piece.idx() as u8) << (count % 2 * 4);
+                    count += 1;
+                }
             }
         }
+        packed
     }
-    sample.feature_count = feature_count as u8;
-    sample
+
+    fn unpack(&self) -> Sample {
+        let mut board = [(Piece::WhitePawn, Square::A1); MAX_POSITION_PIECES];
+        let mut kings = [Square::A1; 2];
+        let mut occupied = self.occupied;
+        let mut count = 0;
+        while occupied != 0 {
+            let square = Square::from_idx(occupied.trailing_zeros() as usize);
+            let nibble = self.pieces[count / 2] >> (count % 2 * 4) & 15;
+            let piece = Piece::ALL[nibble as usize];
+            if piece.piece_type() == PieceType::King {
+                kings[piece.color().idx()] = square;
+            }
+            board[count] = (piece, square);
+            count += 1;
+            occupied &= occupied - 1;
+        }
+        let mut sample = Sample {
+            side_to_move_features: [0; MAX_POSITION_PIECES],
+            opponent_features: [0; MAX_POSITION_PIECES],
+            feature_count: count as u8,
+            target: self.target,
+        };
+        let own = self.side_to_move;
+        let opponent = own.flip();
+        for (index, &(piece, square)) in board[..count].iter().enumerate() {
+            sample.side_to_move_features[index] =
+                nnue::feature_index(own, kings[own.idx()], piece, square) as u16;
+            sample.opponent_features[index] =
+                nnue::feature_index(opponent, kings[opponent.idx()], piece, square) as u16;
+        }
+        sample
+    }
 }
 
 struct Line<'a> {
@@ -539,7 +577,7 @@ fn parse_settings() -> Result<Settings, String> {
     Ok(settings)
 }
 
-fn evaluate_set(params: &Params, samples: &[Sample], thread_count: usize) -> f64 {
+fn evaluate_set(params: &Params, samples: &[PackedSample], thread_count: usize) -> f64 {
     if samples.is_empty() {
         return 0.0;
     }
@@ -551,7 +589,7 @@ fn evaluate_set(params: &Params, samples: &[Sample], thread_count: usize) -> f64
                 scope.spawn(move || {
                     let mut sum = 0.0f64;
                     for sample in part {
-                        let error = sigmoid(forward(params, sample)) - sample.target;
+                        let error = sigmoid(forward(params, &sample.unpack())) - sample.target;
                         sum += (error * error) as f64;
                     }
                     sum
@@ -578,7 +616,7 @@ fn quantization_report(params: &Params, validation_fens: &[String]) {
         let Ok(pos) = Position::from_fen(fen) else {
             continue;
         };
-        let sample = build_sample(&pos, 0.0);
+        let sample = PackedSample::new(&pos, 0.0).unpack();
         let float_cp = forward(params, &sample) as f64 * SCALE as f64;
         let mut acc = nnue::Accumulator::default();
         nnue::refresh(&net, &mut acc, &pos);
@@ -610,22 +648,18 @@ fn main() -> ExitCode {
     };
 
     let started = Instant::now();
-    let mut texts = Vec::new();
-    for path in &settings.data_paths {
-        match fs::read_to_string(path) {
-            Ok(text) => texts.push(text),
+    let mut validation_fens: Vec<String> = Vec::new();
+    let mut rng = TrainingRng::new(settings.seed);
+    let mut train: Vec<PackedSample> = Vec::new();
+    let mut validation: Vec<PackedSample> = Vec::new();
+    'outer: for path in &settings.data_paths {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
             Err(error) => {
                 eprintln!("cannot read {path}: {error}");
                 return ExitCode::from(2);
             }
-        }
-    }
-
-    let mut validation_fens: Vec<String> = Vec::new();
-    let mut rng = TrainingRng::new(settings.seed);
-    let mut train: Vec<Sample> = Vec::new();
-    let mut validation: Vec<Sample> = Vec::new();
-    'outer: for text in &texts {
+        };
         for raw in text.lines() {
             if train.len() + validation.len() >= settings.position_limit {
                 break 'outer;
@@ -636,7 +670,7 @@ fn main() -> ExitCode {
             let Ok(pos) = Position::from_fen(line.fen) else {
                 continue;
             };
-            let sample = build_sample(&pos, target_from_line(&line, settings.score_weight));
+            let sample = PackedSample::new(&pos, target_from_line(&line, settings.score_weight));
             if rng.unit_f32() < settings.validation_fraction {
                 if validation_fens.len() < MAX_VALIDATION_FENS {
                     validation_fens.push(line.fen.to_string());
@@ -647,7 +681,6 @@ fn main() -> ExitCode {
             }
         }
     }
-    drop(texts);
     eprintln!(
         "loaded {} training and {} validation positions in {:.1}s",
         train.len(),
@@ -701,7 +734,11 @@ fn main() -> ExitCode {
                         scope.spawn(move || {
                             let mut grad = Grad::zeros();
                             for &index in part {
-                                backward(current_params, &training_samples[index], &mut grad);
+                                backward(
+                                    current_params,
+                                    &training_samples[index].unpack(),
+                                    &mut grad,
+                                );
                             }
                             grad
                         })
@@ -761,7 +798,7 @@ mod tests {
     }
 
     fn sample_for(fen: &str, target: f32) -> Sample {
-        build_sample(&Position::from_fen(fen).expect("fen"), target)
+        PackedSample::new(&Position::from_fen(fen).expect("fen"), target).unpack()
     }
 
     #[test]
@@ -837,7 +874,7 @@ mod tests {
         ];
         for fen in fens {
             let pos = Position::from_fen(fen).expect("fen");
-            let sample = build_sample(&pos, 0.5);
+            let sample = PackedSample::new(&pos, 0.5).unpack();
             let float_cp = forward(&params, &sample) * SCALE as f32;
             let mut acc = nnue::Accumulator::default();
             nnue::refresh(&net, &mut acc, &pos);
@@ -857,7 +894,10 @@ mod tests {
             ("4k3/8/8/8/8/8/8/3QK3 w - - 0 1", 0.95),
             ("3qk3/8/8/8/8/8/8/4K3 w - - 0 1", 0.05),
         ];
-        let samples: Vec<Sample> = fens.iter().map(|(f, t)| sample_for(f, *t)).collect();
+        let samples: Vec<PackedSample> = fens
+            .iter()
+            .map(|(f, t)| PackedSample::new(&Position::from_fen(f).expect("fen"), *t))
+            .collect();
         let mut rng = TrainingRng::new(3);
         let mut params = Params::random(&mut rng);
         let mut adam = Adam::new();
@@ -865,7 +905,7 @@ mod tests {
         for _ in 0..200 {
             let mut grad = Grad::zeros();
             for s in &samples {
-                backward(&params, s, &mut grad);
+                backward(&params, &s.unpack(), &mut grad);
             }
             adam.apply(&mut params, &grad, 0.01, 1.0 / samples.len() as f32);
         }
