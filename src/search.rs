@@ -25,7 +25,7 @@ use std::time::Duration;
 use crate::board::Position;
 use crate::eval::{bare_king_eval, evaluate as classical_evaluate};
 use crate::movegen::{GEN_ALL, GEN_TACTICAL, MAX_MOVES, MoveList, generate, legal_moves};
-use crate::nnue::{self, Accumulator, Network};
+use crate::nnue::{self, Accumulator, Network, RefreshCache};
 use crate::see::{SEE_VALUE, see_ge};
 use crate::time::Instant;
 use crate::tt::{Bound, TranspositionTable};
@@ -630,6 +630,7 @@ struct Searcher<'a> {
     hist_len: usize,
     net: Option<Arc<Network>>,
     acc: Vec<Accumulator>,
+    refresh_cache: Option<RefreshCache>,
 }
 
 impl<'a> Searcher<'a> {
@@ -653,6 +654,7 @@ impl<'a> Searcher<'a> {
             hist_len += 1;
         }
         let net = if params.nnue { nnue::current() } else { None };
+        let refresh_cache = net.as_deref().map(RefreshCache::new);
         let mut acc = Vec::new();
         if let Some(network) = &net {
             acc = vec![Accumulator::default(); MAX_PLY + 4];
@@ -678,6 +680,7 @@ impl<'a> Searcher<'a> {
             hist_len,
             net,
             acc,
+            refresh_cache,
         }
     }
 
@@ -707,9 +710,9 @@ impl<'a> Searcher<'a> {
 
     #[inline(always)]
     fn update_accumulator(&mut self, pos: &Position, mv: Move, ply: usize) {
-        if let Some(net) = &self.net {
+        if let (Some(net), Some(cache)) = (&self.net, &mut self.refresh_cache) {
             let (head, tail) = self.acc.split_at_mut(ply + 1);
-            nnue::update(net, &head[ply], &mut tail[0], pos, mv);
+            nnue::update(net, cache, &head[ply], &mut tail[0], pos, mv);
         }
     }
 

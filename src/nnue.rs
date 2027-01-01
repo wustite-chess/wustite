@@ -76,7 +76,8 @@
 //! let child = pos.make_move(mv);
 //!
 //! let mut incremental = nnue::Accumulator::default();
-//! nnue::update(&net, &parent, &mut incremental, &pos, mv);
+//! let mut cache = nnue::RefreshCache::new(&net);
+//! nnue::update(&net, &mut cache, &parent, &mut incremental, &pos, mv);
 //!
 //! let mut fresh = nnue::Accumulator::default();
 //! nnue::refresh(&net, &mut fresh, &child);
@@ -86,6 +87,7 @@
 use std::fmt;
 use std::sync::{Arc, OnceLock, RwLock};
 
+use crate::bitboard::Bitboard;
 use crate::board::Position;
 use crate::types::{Color, Move, Piece, PieceType, Square, flag};
 
@@ -399,6 +401,65 @@ fn refresh_perspective(
     }
 }
 
+/// Last accumulator built for each king view, with the pieces it was built from.
+///
+/// A king move that changes the view then only applies the pieces that differ
+/// from the cached board, instead of adding the whole board again. A cache
+/// belongs to the network it was created with.
+pub struct RefreshCache {
+    entries: Vec<CacheEntry>,
+}
+
+#[derive(Clone)]
+#[repr(C, align(64))]
+struct CacheEntry {
+    accumulator: [i16; HIDDEN],
+    pieces: [[Bitboard; 6]; 2],
+}
+
+impl RefreshCache {
+    /// Create a cache of empty boards for `net`.
+    pub fn new(net: &Network) -> RefreshCache {
+        let empty = CacheEntry {
+            accumulator: net.ft_bias,
+            pieces: [[Bitboard::EMPTY; 6]; 2],
+        };
+        RefreshCache {
+            entries: vec![empty; 2 * 2 * KING_BUCKETS],
+        }
+    }
+
+    fn refresh(
+        &mut self,
+        net: &Network,
+        accumulator: &mut [i16; HIDDEN],
+        pos: &Position,
+        perspective: Color,
+    ) {
+        let view = KingView::new(perspective, pos.king_square(perspective));
+        let mirrored = usize::from(view.flip & 7 != 0);
+        let index = (view.offset / 768 * 2 + mirrored) * 2 + perspective.idx();
+        let entry = &mut self.entries[index];
+        for color in Color::ALL {
+            for piece_type in PieceType::ALL {
+                let piece = Piece::new(color, piece_type);
+                let cached = &mut entry.pieces[color.idx()][piece_type.idx()];
+                let current = pos.pieces(color, piece_type);
+                for square in current & !*cached {
+                    let feature = view.feature(perspective, piece, square);
+                    simd::add_assign(&mut entry.accumulator, net.column(feature));
+                }
+                for square in *cached & !current {
+                    let feature = view.feature(perspective, piece, square);
+                    simd::sub_assign(&mut entry.accumulator, net.column(feature));
+                }
+                *cached = current;
+            }
+        }
+        *accumulator = entry.accumulator;
+    }
+}
+
 /// Scalar implementation of [`refresh`], useful for checking SIMD parity.
 pub fn scalar_refresh(net: &Network, acc: &mut Accumulator, pos: &Position) {
     for perspective in Color::ALL {
@@ -419,9 +480,11 @@ pub fn scalar_refresh(net: &Network, acc: &mut Accumulator, pos: &Position) {
 /// Derive the child accumulator for legal move `chess_move` played on `pos`.
 ///
 /// `parent_accumulator` must be the accumulator produced for `pos` by [`refresh`] or a prior
-/// [`update`] using the same network. The move must be legal in `pos`.
+/// [`update`] using the same network, and `cache` must come from that network
+/// too. The move must be legal in `pos`.
 pub fn update(
     net: &Network,
+    cache: &mut RefreshCache,
     parent_accumulator: &Accumulator,
     child_accumulator: &mut Accumulator,
     pos: &Position,
@@ -478,17 +541,25 @@ pub fn update(
             && moving_piece.piece_type() == PieceType::King
             && KingView::new(perspective, to_square) != view
         {
-            refresh_perspective(net, accumulator, &pos.make_move(chess_move), perspective);
+            cache.refresh(net, accumulator, &pos.make_move(chess_move), perspective);
             continue;
         }
-        *accumulator = parent_accumulator.v[index];
-        for &(piece, square) in &added_features[..added_count] {
+        // Every move adds and removes at least one piece, so do that pair while copying.
+        let (added_piece, added_square) = added_features[0];
+        let (removed_piece, removed_square) = removed_features[0];
+        simd::copy_add_sub(
+            accumulator,
+            &parent_accumulator.v[index],
+            net.column(view.feature(perspective, added_piece, added_square)),
+            net.column(view.feature(perspective, removed_piece, removed_square)),
+        );
+        for &(piece, square) in &added_features[1..added_count] {
             simd::add_assign(
                 accumulator,
                 net.column(view.feature(perspective, piece, square)),
             );
         }
-        for &(piece, square) in &removed_features[..removed_count] {
+        for &(piece, square) in &removed_features[1..removed_count] {
             simd::sub_assign(
                 accumulator,
                 net.column(view.feature(perspective, piece, square)),
@@ -602,6 +673,18 @@ mod simd {
             }
         }
 
+        #[inline(always)]
+        pub fn copy_add_sub(
+            dst: &mut [i16; HIDDEN],
+            src: &[i16; HIDDEN],
+            add: &[i16],
+            sub: &[i16],
+        ) {
+            for (((d, s), a), b) in dst.iter_mut().zip(src).zip(add).zip(sub) {
+                *d = s.wrapping_add(*a).wrapping_sub(*b);
+            }
+        }
+
         pub fn screlu_dot(acc: &[i16; HIDDEN], weights: &[i16]) -> i32 {
             let mut sum = 0i32;
             for (a, w) in acc.iter().zip(weights) {
@@ -655,6 +738,20 @@ mod simd {
                     i += 16;
                 }
             }
+        }
+
+        /// # Safety
+        ///
+        /// The CPU must support AVX2.
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn copy_add_sub(
+            dst: &mut [i16; HIDDEN],
+            src: &[i16; HIDDEN],
+            add: &[i16],
+            sub: &[i16],
+        ) {
+            // The compiler vectorizes this loop for the enabled features.
+            super::scalar::copy_add_sub(dst, src, add, sub);
         }
 
         /// # Safety
@@ -723,6 +820,20 @@ mod simd {
                     i += 32;
                 }
             }
+        }
+
+        /// # Safety
+        ///
+        /// The CPU must support AVX-512F and AVX-512BW.
+        #[target_feature(enable = "avx512f,avx512bw")]
+        pub unsafe fn copy_add_sub(
+            dst: &mut [i16; HIDDEN],
+            src: &[i16; HIDDEN],
+            add: &[i16],
+            sub: &[i16],
+        ) {
+            // The compiler vectorizes this loop for the enabled features.
+            super::scalar::copy_add_sub(dst, src, add, sub);
         }
 
         /// # Safety
@@ -817,6 +928,22 @@ mod simd {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+    #[inline(always)]
+    pub fn copy_add_sub(dst: &mut [i16; HIDDEN], src: &[i16; HIDDEN], add: &[i16], sub: &[i16]) {
+        unsafe { avx512::copy_add_sub(dst, src, add, sub) }
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx512bw")))]
+    #[inline(always)]
+    pub fn copy_add_sub(dst: &mut [i16; HIDDEN], src: &[i16; HIDDEN], add: &[i16], sub: &[i16]) {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { avx2::copy_add_sub(dst, src, add, sub) }
+        } else {
+            scalar::copy_add_sub(dst, src, add, sub)
+        }
+    }
+
     #[cfg(not(target_arch = "x86_64"))]
-    pub use self::scalar::{add_assign, screlu_dot, sub_assign};
+    pub use self::scalar::{add_assign, copy_add_sub, screlu_dot, sub_assign};
 }

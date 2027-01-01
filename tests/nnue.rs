@@ -8,8 +8,8 @@
 use wustite::Position;
 use wustite::movegen::legal_moves;
 use wustite::nnue::{
-    Accumulator, FILE_BYTES, HEADER_BYTES, HIDDEN, INPUTS, LoadError, MAGIC, Network, VERSION,
-    evaluate, feature_index, refresh, scalar_evaluate, scalar_refresh, serialize, update,
+    Accumulator, FILE_BYTES, HEADER_BYTES, HIDDEN, INPUTS, LoadError, MAGIC, Network, RefreshCache,
+    VERSION, evaluate, feature_index, refresh, scalar_evaluate, scalar_refresh, serialize, update,
 };
 use wustite::perft::SUITE;
 use wustite::types::{Color, Piece};
@@ -65,6 +65,7 @@ fn assert_accumulators_equal(actual: &Accumulator, expected: &Accumulator, conte
 #[test]
 fn every_move_updates_incrementally_like_a_refresh() {
     let net = network_from_seed(7);
+    let mut cache = RefreshCache::new(&net);
     let mut test_fens: Vec<String> = SUITE.iter().map(|case| case.fen.to_string()).collect();
     test_fens.extend(
         RANDOM_POSITIONS
@@ -91,7 +92,14 @@ fn every_move_updates_incrementally_like_a_refresh() {
         for &chess_move in legal_moves(&position).iter() {
             let child_position = position.make_move(chess_move);
             let mut incremental = Accumulator::default();
-            update(&net, &refreshed, &mut incremental, &position, chess_move);
+            update(
+                &net,
+                &mut cache,
+                &refreshed,
+                &mut incremental,
+                &position,
+                chess_move,
+            );
             let mut full_refresh = Accumulator::default();
             scalar_refresh(&net, &mut full_refresh, &child_position);
             assert_accumulators_equal(
@@ -108,6 +116,7 @@ fn every_move_updates_incrementally_like_a_refresh() {
 #[test]
 fn long_random_games_stay_in_sync() {
     let net = network_from_seed(11);
+    let mut cache = RefreshCache::new(&net);
     let mut rng = DeterministicRng(0xABCDEF);
     for fen in RANDOM_POSITIONS
         .lines()
@@ -127,6 +136,7 @@ fn long_random_games_stay_in_sync() {
             let mut child_accumulator = Accumulator::default();
             update(
                 &net,
+                &mut cache,
                 &accumulator,
                 &mut child_accumulator,
                 &position,
