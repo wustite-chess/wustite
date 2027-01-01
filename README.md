@@ -192,7 +192,7 @@ Self-play data comes from `examples/datagen.rs`, which writes `fen;score;wdl` li
 cargo run --release --example datagen -- --out data.txt --threads 4 --positions 2000000 --nodes 8000
 ```
 
-`--net FILE` labels positions with an existing network instead of PeSTO. The built-in network was trained on about 90 million positions generated this way, using `examples/train.rs`, a pure-Rust trainer. The repo also includes a magic multiplier finder in `examples/find_magics.rs`.
+`--net FILE` labels positions with an existing network instead of PeSTO. The built-in network was trained on about 120 million positions generated this way, using `examples/train.rs`, a pure-Rust trainer. The repo also includes a magic multiplier finder in `examples/find_magics.rs`.
 
 Strength tests run through `tools/sprt.py`, which needs Python 3 and [fastchess](https://github.com/Disservin/fastchess/releases). Put the fastchess executable in `testing/` or on your `PATH`. The script downloads the [`UHO_Lichess_4852_v1`](https://github.com/official-stockfish/books) opening book on its first run.
 
